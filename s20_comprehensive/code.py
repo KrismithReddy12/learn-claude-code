@@ -9,9 +9,15 @@ This final chapter intentionally puts the earlier teaching mechanisms back
 together: dispatch, permission, hooks, todo, subagent, skills, compaction,
 memory, prompt assembly, error recovery, task graph, background tasks, cron,
 teams, protocols, autonomous agents, worktrees, and MCP.
+
+Env/client setup and the base tool schemas come from common.py. s20's base
+tools gain a ``cwd`` parameter (worktree isolation) and run_in_background
+(dispatcher); they delegate to make_base_tools(cwd or WORKDIR). The __main__
+REPL stays inline because terminal_print needs thread-safe printing across
+teammate/cron/queue threads.
 """
 
-import ast, json, os, subprocess, time, random, threading, re
+import ast, json, os, subprocess, sys, time, random, threading, re
 from pathlib import Path
 from datetime import datetime
 from dataclasses import dataclass, asdict, field
@@ -24,22 +30,25 @@ try:
 except ImportError:
     READLINE_AVAILABLE = False
 
-from anthropic import Anthropic
-from dotenv import load_dotenv
+# Bootstrap repo root onto sys.path so `from common import ...` works whether
+# this file is run directly or loaded by tests.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-load_dotenv(override=True)
-if os.getenv("ANTHROPIC_BASE_URL"):
-    os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+from common import init_env, make_base_tools, select_tools
 
-WORKDIR = Path.cwd()
-client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
-MODEL = os.environ["MODEL_ID"]
+client, MODEL, WORKDIR = init_env()
 PRIMARY_MODEL = MODEL
 FALLBACK_MODEL = os.getenv("FALLBACK_MODEL_ID")
 
 SKILLS_DIR = WORKDIR / "skills"
 TRANSCRIPT_DIR = WORKDIR / ".transcripts"
 TOOL_RESULTS_DIR = WORKDIR / ".task_outputs" / "tool-results"
+
+
+def _base_tools(cwd: Path = None):
+    """Base tool closures bound to cwd (or WORKDIR) — s20's worktree-aware
+    dispatch passes a worktree-specific cwd for teammate tool calls."""
+    return make_base_tools(cwd or WORKDIR)
 
 DEFAULT_MAX_TOKENS = 8000
 ESCALATED_MAX_TOKENS = 16000
@@ -68,72 +77,20 @@ def terminal_print(text: str):
     print(f"\r\033[K{text}")
     print(PROMPT + line, end="", flush=True)
 
-# ── Task System ──
-
-# Tasks are tiny durable records. Later systems add ownership, dependencies,
-# worktrees, and teammates on top of this same file-backed state.
-TASKS_DIR = WORKDIR / ".tasks"
-TASKS_DIR.mkdir(exist_ok=True)
-CURRENT_TODOS: list[dict] = []
-
-
-@dataclass
-class Task:
-    id: str
-    subject: str
-    description: str
-    status: str
-    owner: str | None
-    blockedBy: list[str]
-    worktree: str | None = None
-
-
-def _task_path(task_id: str) -> Path:
-    return TASKS_DIR / f"{task_id}.json"
-
-
-def create_task(subject: str, description: str = "",
-                blockedBy: list[str] | None = None) -> Task:
-    task = Task(
-        id=f"task_{int(time.time())}_{random.randint(0, 9999):04d}",
-        subject=subject, description=description,
-        status="pending", owner=None,
-        blockedBy=blockedBy or [],
-    )
-    save_task(task)
-    return task
-
-
-def save_task(task: Task):
-    _task_path(task.id).write_text(json.dumps(asdict(task), indent=2))
-
-
-def load_task(task_id: str) -> Task:
-    return Task(**json.loads(_task_path(task_id).read_text()))
-
-
-def list_tasks() -> list[Task]:
-    return [Task(**json.loads(p.read_text()))
-            for p in sorted(TASKS_DIR.glob("task_*.json"))]
-
-
-def get_task_json(task_id: str) -> str:
-    return json.dumps(asdict(load_task(task_id)), indent=2)
-
-
-def can_start(task_id: str) -> bool:
-    # Dependencies are intentionally simple: every blocker must exist and be
-    # completed before the task can be claimed.
-    task = load_task(task_id)
-    for dep_id in task.blockedBy:
-        if not _task_path(dep_id).exists():
-            return False
-        if load_task(dep_id).status != "completed":
-            return False
-    return True
+# ── Task System (base from s12 via mechanisms/tasks.py; claim_task enhanced — s17 teaches owner-check) ──
+# s12 defines the base inline; s18-s20 import it and override claim_task
+# with the s17 owner-check + missing-deps enhancement. The optional
+# `worktree` slot on Task is forward-compatible (s12-s17 leave it None).
+from mechanisms.tasks import (
+    init_tasks, Task, create_task, save_task, load_task, list_tasks,
+    get_task_json, can_start, complete_task, task_path)
+init_tasks(WORKDIR)
+CURRENT_TODOS: list[dict] = []   # s20: in-memory todo overlay (UI state)
 
 
 def claim_task(task_id: str, owner: str = "agent") -> str:
+    # s17+ enhancement over s12's base (mechanisms/tasks.py): owner-check +
+    # missing-deps split. s12's base has neither; s17 introduces both here.
     task = load_task(task_id)
     if task.status != "pending":
         return f"Task {task_id} is {task.status}, cannot claim"
@@ -141,8 +98,8 @@ def claim_task(task_id: str, owner: str = "agent") -> str:
         return f"Task {task_id} already owned by {task.owner}"
     if not can_start(task_id):
         deps = [d for d in task.blockedBy
-                if _task_path(d).exists() and load_task(d).status != "completed"]
-        missing = [d for d in task.blockedBy if not _task_path(d).exists()]
+                if task_path(d).exists() and load_task(d).status != "completed"]
+        missing = [d for d in task.blockedBy if not task_path(d).exists()]
         parts = []
         if deps: parts.append(f"blocked by: {deps}")
         if missing: parts.append(f"missing deps: {missing}")
@@ -152,21 +109,6 @@ def claim_task(task_id: str, owner: str = "agent") -> str:
     save_task(task)
     print(f"  \033[36m[claim] {task.subject} → in_progress\033[0m")
     return f"Claimed {task.id} ({task.subject})"
-
-
-def complete_task(task_id: str) -> str:
-    task = load_task(task_id)
-    if task.status != "in_progress":
-        return f"Task {task_id} is {task.status}, cannot complete"
-    task.status = "completed"
-    save_task(task)
-    unblocked = [t.subject for t in list_tasks()
-                 if t.status == "pending" and t.blockedBy and can_start(t.id)]
-    print(f"  \033[32m[complete] {task.subject} ✓\033[0m")
-    msg = f"Completed {task.id} ({task.subject})"
-    if unblocked:
-        msg += f"\nUnblocked: {', '.join(unblocked)}"
-    return msg
 
 
 # ── Worktree System ──
@@ -375,31 +317,24 @@ def assemble_system_prompt(context: dict) -> str:
 
 
 # ── Basic Tools ──
+# s20 adds a cwd param to every base tool (worktree isolation) and
+# run_in_background to bash (dispatcher consumes it). They delegate to
+# make_base_tools(cwd or WORKDIR); run_read also keeps an offset param the
+# base lacks, so it stays local (delegating safe_path for the cwd part).
 
 def safe_path(p: str, cwd: Path = None) -> Path:
-    # File tools stay inside the workspace or teammate worktree. Bash remains
-    # powerful on purpose and is controlled by the permission hook instead.
-    base = cwd or WORKDIR
-    path = (base / p).resolve()
-    if not path.is_relative_to(base):
-        raise ValueError(f"Path escapes workspace: {p}")
-    return path
+    return _base_tools(cwd)[0](p)
 
 
 def run_bash(command: str, cwd: Path = None,
              run_in_background: bool = False) -> str:
     # run_in_background is consumed by the dispatcher; direct execution ignores it.
-    try:
-        r = subprocess.run(command, shell=True, cwd=cwd or WORKDIR,
-                           capture_output=True, text=True, timeout=120)
-        out = (r.stdout + r.stderr).strip()
-        return out[:50000] if out else "(no output)"
-    except subprocess.TimeoutExpired:
-        return "Error: Timeout (120s)"
+    return _base_tools(cwd)[1](command)
 
 
 def run_read(path: str, limit: int | None = None,
              offset: int = 0, cwd: Path = None) -> str:
+    # s20 adds offset (base run_read only has limit); safe_path delegates cwd.
     try:
         lines = safe_path(path, cwd).read_text().splitlines()
         offset = max(int(offset or 0), 0)
@@ -413,39 +348,16 @@ def run_read(path: str, limit: int | None = None,
 
 
 def run_write(path: str, content: str, cwd: Path = None) -> str:
-    try:
-        fp = safe_path(path, cwd)
-        fp.parent.mkdir(parents=True, exist_ok=True)
-        fp.write_text(content)
-        return f"Wrote {len(content)} bytes to {path}"
-    except Exception as e:
-        return f"Error: {e}"
+    return _base_tools(cwd)[3](path, content)
 
 
 def run_edit(path: str, old_text: str, new_text: str,
              cwd: Path = None) -> str:
-    try:
-        fp = safe_path(path, cwd)
-        text = fp.read_text()
-        if old_text not in text:
-            return f"Error: text not found in {path}"
-        fp.write_text(text.replace(old_text, new_text, 1))
-        return f"Edited {path}"
-    except Exception as e:
-        return f"Error: {e}"
+    return _base_tools(cwd)[4](path, old_text, new_text)
 
 
 def run_glob(pattern: str, cwd: Path = None) -> str:
-    import glob as g
-    try:
-        base = cwd or WORKDIR
-        results = []
-        for match in g.glob(pattern, root_dir=base):
-            if (base / match).resolve().is_relative_to(base):
-                results.append(match)
-        return "\n".join(results) if results else "(no matches)"
-    except Exception as e:
-        return f"Error: {e}"
+    return _base_tools(cwd)[5](pattern)
 
 
 def call_tool_handler(handler, args: dict, name: str) -> str:
@@ -487,38 +399,14 @@ def run_todo_write(todos: list) -> str:
     return f"Updated {len(CURRENT_TODOS)} todos"
 
 
-# ── MessageBus ──
-
-# Team communication is append-only JSONL mailboxes. This keeps the protocol
-# inspectable on disk and lets background teammates send messages.
-MAILBOX_DIR = WORKDIR / ".mailboxes"
-MAILBOX_DIR.mkdir(exist_ok=True)
-
-
-class MessageBus:
-    def send(self, from_agent: str, to_agent: str, content: str,
-             msg_type: str = "message", metadata: dict = None):
-        msg = {"from": from_agent, "to": to_agent,
-               "content": content, "type": msg_type,
-               "ts": time.time(), "metadata": metadata or {}}
-        inbox = MAILBOX_DIR / f"{to_agent}.jsonl"
-        with open(inbox, "a") as f:
-            f.write(json.dumps(msg) + "\n")
-        terminal_print(f"  \033[33m[bus] {from_agent} → {to_agent}: "
-                       f"({msg_type}) {content[:50]}\033[0m")
-
-    def read_inbox(self, agent: str) -> list[dict]:
-        inbox = MAILBOX_DIR / f"{agent}.jsonl"
-        if not inbox.exists():
-            return []
-        msgs = [json.loads(line) for line in inbox.read_text().splitlines()
-                if line.strip()]
-        inbox.unlink()
-        return msgs
-
-
+# ── MessageBus (from s15 via mechanisms/messagebus.py; issue #349) ──
+# s15 defines this inline (first-appearance rule); s16+ reuse it.
+# s16 added the `metadata` param to send (carried forward here).
+from mechanisms.messagebus import MessageBus, init_messagebus
+init_messagebus(WORKDIR)
 BUS = MessageBus()
 active_teammates: dict[str, bool] = {}
+
 
 # ── Protocol State ──
 
@@ -573,12 +461,11 @@ IDLE_TIMEOUT = 60
 
 def scan_unclaimed_tasks() -> list[dict]:
     unclaimed = []
-    for f in sorted(TASKS_DIR.glob("task_*.json")):
-        task = json.loads(f.read_text())
-        if (task.get("status") == "pending"
-                and not task.get("owner")
-                and can_start(task["id"])):
-            unclaimed.append(task)
+    for task in list_tasks():
+        if (task.status == "pending"
+                and not task.owner
+                and can_start(task.id)):
+            unclaimed.append(asdict(task))
     return unclaimed
 
 
@@ -969,31 +856,16 @@ SUB_SYSTEM = (
 
 
 SUB_TOOLS = [
-    {"name": "bash", "description": "Run a shell command.",
-     "input_schema": {"type": "object",
-                      "properties": {"command": {"type": "string"}},
-                      "required": ["command"]}},
+    # bash/write_file/edit_file/glob are standard schemas from common.select_tools.
+    # read_file keeps an offset param the base lacks, so it stays inline.
+    *select_tools(("bash",)),
     {"name": "read_file", "description": "Read file contents.",
      "input_schema": {"type": "object",
                       "properties": {"path": {"type": "string"},
                                      "limit": {"type": "integer"},
                                      "offset": {"type": "integer"}},
                       "required": ["path"]}},
-    {"name": "write_file", "description": "Write content to a file.",
-     "input_schema": {"type": "object",
-                      "properties": {"path": {"type": "string"},
-                                     "content": {"type": "string"}},
-                      "required": ["path", "content"]}},
-    {"name": "edit_file", "description": "Replace exact text in a file once.",
-     "input_schema": {"type": "object",
-                      "properties": {"path": {"type": "string"},
-                                     "old_text": {"type": "string"},
-                                     "new_text": {"type": "string"}},
-                      "required": ["path", "old_text", "new_text"]}},
-    {"name": "glob", "description": "Find files matching a glob pattern.",
-     "input_schema": {"type": "object",
-                      "properties": {"pattern": {"type": "string"}},
-                      "required": ["pattern"]}},
+    *select_tools(("write_file", "edit_file", "glob")),
 ]
 
 
@@ -1734,21 +1606,10 @@ BUILTIN_TOOLS = [
                                      "limit": {"type": "integer"},
                                      "offset": {"type": "integer"}},
                       "required": ["path"]}},
-    {"name": "write_file", "description": "Write content to a file.",
-     "input_schema": {"type": "object",
-                      "properties": {"path": {"type": "string"},
-                                     "content": {"type": "string"}},
-                      "required": ["path", "content"]}},
-    {"name": "edit_file", "description": "Replace exact text in a file once.",
-     "input_schema": {"type": "object",
-                      "properties": {"path": {"type": "string"},
-                                     "old_text": {"type": "string"},
-                                     "new_text": {"type": "string"}},
-                      "required": ["path", "old_text", "new_text"]}},
-    {"name": "glob", "description": "Find files matching a glob pattern.",
-     "input_schema": {"type": "object",
-                      "properties": {"pattern": {"type": "string"}},
-                      "required": ["pattern"]}},
+    # Standard write_file/edit_file/glob schemas come from common.select_tools.
+    # bash and read_file stay inline: bash carries run_in_background (the
+    # dispatcher consumes it) and read_file carries offset (base lacks it).
+    *select_tools(("write_file", "edit_file", "glob")),
     {"name": "todo_write",
      "description": "Create and manage a task list for the current session.",
      "input_schema": {"type": "object",

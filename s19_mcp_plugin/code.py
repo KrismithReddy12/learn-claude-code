@@ -19,91 +19,52 @@ ASCII flow:
   connect_mcp("docs") → MCPClient discovers tools →
   assemble_tool_pool → [builtin... , mcp__docs__search, mcp__docs__get_version]
   agent_loop uses assembled pool
+
+Env/client setup and the base tool schemas come from common.py. s19's base
+tools gain a ``cwd`` parameter (worktree isolation, inherited from s18), so
+they are re-defined locally and delegate to make_base_tools(cwd or WORKDIR).
+The __main__ REPL stays inline because the lead inbox routing needs a custom
+post-turn step.
 """
 
-import os, subprocess, json, time, random, threading, re
+import json
+import random
+import re
+import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 from datetime import datetime
 from dataclasses import dataclass, asdict, field
 
-try:
-    import readline
-    readline.parse_and_bind('set bind-tty-special-chars off')
-except ImportError:
-    pass
+# Bootstrap repo root onto sys.path so `from common import ...` works whether
+# this file is run directly or loaded by tests.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from anthropic import Anthropic
-from dotenv import load_dotenv
+from common import init_env, make_base_tools, select_tools
 
-load_dotenv(override=True)
-if os.getenv("ANTHROPIC_BASE_URL"):
-    os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
-
-WORKDIR = Path.cwd()
-client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
-MODEL = os.environ["MODEL_ID"]
-
-# ── Task System ──
-
-TASKS_DIR = WORKDIR / ".tasks"
-TASKS_DIR.mkdir(exist_ok=True)
+client, MODEL, WORKDIR = init_env()
 
 
-@dataclass
-class Task:
-    id: str
-    subject: str
-    description: str
-    status: str
-    owner: str | None
-    blockedBy: list[str]
-    worktree: str | None = None
+def _base_tools(cwd: Path = None):
+    """Base tool closures bound to cwd (or WORKDIR) — s19's worktree-aware
+    dispatch passes a worktree-specific cwd for teammate tool calls."""
+    return make_base_tools(cwd or WORKDIR)
 
-
-def _task_path(task_id: str) -> Path:
-    return TASKS_DIR / f"{task_id}.json"
-
-
-def create_task(subject: str, description: str = "",
-                blockedBy: list[str] | None = None) -> Task:
-    task = Task(
-        id=f"task_{int(time.time())}_{random.randint(0, 9999):04d}",
-        subject=subject, description=description,
-        status="pending", owner=None,
-        blockedBy=blockedBy or [],
-    )
-    save_task(task)
-    return task
-
-
-def save_task(task: Task):
-    _task_path(task.id).write_text(json.dumps(asdict(task), indent=2))
-
-
-def load_task(task_id: str) -> Task:
-    return Task(**json.loads(_task_path(task_id).read_text()))
-
-
-def list_tasks() -> list[Task]:
-    return [Task(**json.loads(p.read_text()))
-            for p in sorted(TASKS_DIR.glob("task_*.json"))]
-
-
-def get_task_json(task_id: str) -> str:
-    return json.dumps(asdict(load_task(task_id)), indent=2)
-
-
-def can_start(task_id: str) -> bool:
-    task = load_task(task_id)
-    for dep_id in task.blockedBy:
-        if not _task_path(dep_id).exists():
-            return False
-        if load_task(dep_id).status != "completed":
-            return False
-    return True
+# ── Task System (base from s12 via mechanisms/tasks.py; claim_task enhanced — s17 teaches owner-check) ──
+# s12 defines the base inline; s18-s20 import it and override claim_task
+# with the s17 owner-check + missing-deps enhancement. The optional
+# `worktree` slot on Task is forward-compatible (s12-s17 leave it None).
+from mechanisms.tasks import (
+    init_tasks, Task, create_task, save_task, load_task, list_tasks,
+    get_task_json, can_start, complete_task, task_path)
+init_tasks(WORKDIR)
 
 
 def claim_task(task_id: str, owner: str = "agent") -> str:
+    # s17+ enhancement over s12's base (mechanisms/tasks.py): owner-check +
+    # missing-deps split. s12's base has neither; s17 introduces both here.
     task = load_task(task_id)
     if task.status != "pending":
         return f"Task {task_id} is {task.status}, cannot claim"
@@ -111,8 +72,8 @@ def claim_task(task_id: str, owner: str = "agent") -> str:
         return f"Task {task_id} already owned by {task.owner}"
     if not can_start(task_id):
         deps = [d for d in task.blockedBy
-                if _task_path(d).exists() and load_task(d).status != "completed"]
-        missing = [d for d in task.blockedBy if not _task_path(d).exists()]
+                if task_path(d).exists() and load_task(d).status != "completed"]
+        missing = [d for d in task.blockedBy if not task_path(d).exists()]
         parts = []
         if deps: parts.append(f"blocked by: {deps}")
         if missing: parts.append(f"missing deps: {missing}")
@@ -122,21 +83,6 @@ def claim_task(task_id: str, owner: str = "agent") -> str:
     save_task(task)
     print(f"  \033[36m[claim] {task.subject} → in_progress\033[0m")
     return f"Claimed {task.id} ({task.subject})"
-
-
-def complete_task(task_id: str) -> str:
-    task = load_task(task_id)
-    if task.status != "in_progress":
-        return f"Task {task_id} is {task.status}, cannot complete"
-    task.status = "completed"
-    save_task(task)
-    unblocked = [t.subject for t in list_tasks()
-                 if t.status == "pending" and t.blockedBy and can_start(t.id)]
-    print(f"  \033[32m[complete] {task.subject} ✓\033[0m")
-    msg = f"Completed {task.id} ({task.subject})"
-    if unblocked:
-        msg += f"\nUnblocked: {', '.join(unblocked)}"
-    return msg
 
 
 # ── Worktree System ──
@@ -273,73 +219,29 @@ def assemble_system_prompt(context: dict) -> str:
 # ── Basic Tools ──
 
 def safe_path(p: str, cwd: Path = None) -> Path:
-    base = cwd or WORKDIR
-    path = (base / p).resolve()
-    if not path.is_relative_to(base):
-        raise ValueError(f"Path escapes workspace: {p}")
-    return path
+    return _base_tools(cwd)[0](p)
 
 
 def run_bash(command: str, cwd: Path = None) -> str:
-    try:
-        r = subprocess.run(command, shell=True, cwd=cwd or WORKDIR,
-                           capture_output=True, text=True, timeout=120)
-        out = (r.stdout + r.stderr).strip()
-        return out[:50000] if out else "(no output)"
-    except subprocess.TimeoutExpired:
-        return "Error: Timeout (120s)"
+    return _base_tools(cwd)[1](command)
 
 
 def run_read(path: str, limit: int | None = None, cwd: Path = None) -> str:
-    try:
-        lines = safe_path(path, cwd).read_text().splitlines()
-        if limit and limit < len(lines):
-            lines = lines[:limit] + [f"... ({len(lines) - limit} more lines)"]
-        return "\n".join(lines)
-    except Exception as e:
-        return f"Error: {e}"
+    return _base_tools(cwd)[2](path, limit)
 
 
 def run_write(path: str, content: str, cwd: Path = None) -> str:
-    try:
-        fp = safe_path(path, cwd)
-        fp.parent.mkdir(parents=True, exist_ok=True)
-        fp.write_text(content)
-        return f"Wrote {len(content)} bytes to {path}"
-    except Exception as e:
-        return f"Error: {e}"
+    return _base_tools(cwd)[3](path, content)
 
 
-# ── MessageBus ──
-
-MAILBOX_DIR = WORKDIR / ".mailboxes"
-MAILBOX_DIR.mkdir(exist_ok=True)
-
-
-class MessageBus:
-    def send(self, from_agent: str, to_agent: str, content: str,
-             msg_type: str = "message", metadata: dict = None):
-        msg = {"from": from_agent, "to": to_agent,
-               "content": content, "type": msg_type,
-               "ts": time.time(), "metadata": metadata or {}}
-        inbox = MAILBOX_DIR / f"{to_agent}.jsonl"
-        with open(inbox, "a") as f:
-            f.write(json.dumps(msg) + "\n")
-        print(f"  \033[33m[bus] {from_agent} → {to_agent}: "
-              f"({msg_type}) {content[:50]}\033[0m")
-
-    def read_inbox(self, agent: str) -> list[dict]:
-        inbox = MAILBOX_DIR / f"{agent}.jsonl"
-        if not inbox.exists():
-            return []
-        msgs = [json.loads(line) for line in inbox.read_text().splitlines()
-                if line.strip()]
-        inbox.unlink()
-        return msgs
-
-
+# ── MessageBus (from s15 via mechanisms/messagebus.py; issue #349) ──
+# s15 defines this inline (first-appearance rule); s16+ reuse it.
+# s16 added the `metadata` param to send (carried forward here).
+from mechanisms.messagebus import MessageBus, init_messagebus
+init_messagebus(WORKDIR)
 BUS = MessageBus()
 active_teammates: dict[str, bool] = {}
+
 
 # ── Protocol State ──
 
@@ -392,12 +294,11 @@ IDLE_TIMEOUT = 60
 
 def scan_unclaimed_tasks() -> list[dict]:
     unclaimed = []
-    for f in sorted(TASKS_DIR.glob("task_*.json")):
-        task = json.loads(f.read_text())
-        if (task.get("status") == "pending"
-                and not task.get("owner")
-                and can_start(task["id"])):
-            unclaimed.append(task)
+    for task in list_tasks():
+        if (task.status == "pending"
+                and not task.owner
+                and can_start(task.id)):
+            unclaimed.append(asdict(task))
     return unclaimed
 
 
@@ -836,21 +737,7 @@ def run_connect_mcp(name: str) -> str:
 
 # ── Tool Definitions ──
 
-BUILTIN_TOOLS = [
-    {"name": "bash", "description": "Run a shell command.",
-     "input_schema": {"type": "object",
-                      "properties": {"command": {"type": "string"}},
-                      "required": ["command"]}},
-    {"name": "read_file", "description": "Read file contents.",
-     "input_schema": {"type": "object",
-                      "properties": {"path": {"type": "string"},
-                                     "limit": {"type": "integer"}},
-                      "required": ["path"]}},
-    {"name": "write_file", "description": "Write content to a file.",
-     "input_schema": {"type": "object",
-                      "properties": {"path": {"type": "string"},
-                                     "content": {"type": "string"}},
-                      "required": ["path", "content"]}},
+BUILTIN_TOOLS = select_tools(("bash", "read_file", "write_file")) + [
     {"name": "create_task", "description": "Create a task.",
      "input_schema": {"type": "object",
                       "properties": {"subject": {"type": "string"},
