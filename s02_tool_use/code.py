@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """
-s02: Tool Use — 在 s01 基础上新增 4 个工具 + 分发映射。
+s02: Tool Use - adds five tools and a dispatch map on top of s01.
 
 运行: python s02_tool_use/code.py
 需要: pip install anthropic python-dotenv + .env 中配置 ANTHROPIC_API_KEY
 
 本文件 = s01 的全部代码 + 以下新增:
-  + run_read / run_write / run_edit / run_glob 四个工具实现
+  + Five tool implementations: run_read / run_write / run_edit / run_glob / run_generate_image
   + TOOL_HANDLERS 分发映射（替代 s01 中硬编码的 run_bash 调用）
   + safe_path 路径安全校验
 
 循环本身（agent_loop）与 s01 完全一致。
 """
 
-import os, subprocess
+import os, subprocess, json, urllib.request
 from pathlib import Path
 
 try:
@@ -60,7 +60,7 @@ def run_bash(command: str) -> str:
 
 
 # ═══════════════════════════════════════════════════════════
-#  NEW in s02: 4 个新工具
+#  NEW in s02: 5 tools
 # ═══════════════════════════════════════════════════════════
 
 def safe_path(p: str) -> Path:
@@ -114,8 +114,44 @@ def run_glob(pattern: str) -> str:
         return f"Error: {e}"
 
 
+def run_generate_image(prompt: str, aspect_ratio: str = "1:1") -> str:
+    """Generate an image with MiniMax and return the image URL."""
+    api_key = os.getenv("MINIMAX_API_KEY")
+    if not api_key:
+        return "Error: set MINIMAX_API_KEY to use image generation"
+    api_host = (os.getenv("MINIMAX_API_HOST") or "https://api.minimax.io").rstrip("/")
+
+    payload = {
+        "model": "image-01",
+        "prompt": prompt,
+        "aspect_ratio": aspect_ratio,
+        "n": 1,
+        "response_format": "url",
+    }
+    req = urllib.request.Request(
+        f"{api_host}/v1/image_generation",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        status = data.get("base_resp", {}).get("status_code")
+        if status not in (None, 0):
+            msg = data.get("base_resp", {}).get("status_msg", "unknown error")
+            return f"Error: MiniMax image generation failed ({status}): {msg}"
+        urls = data.get("data", {}).get("image_urls") or []
+        return urls[0] if urls else f"Error: no image URL returned: {data}"
+    except Exception as e:
+        return f"Error: {e}"
+
+
 # ═══════════════════════════════════════════════════════════
-#  NEW in s02: 工具定义（s01 只有一个 bash，现在扩展到 5 个）
+#  NEW in s02: tool definitions (s01 has only bash; s02 has 6 tools)
 # ═══════════════════════════════════════════════════════════
 
 TOOLS = [
@@ -129,6 +165,8 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}},
     {"name": "glob", "description": "Find files matching a glob pattern.",
      "input_schema": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}},
+    {"name": "generate_image", "description": "Generate an image from a text prompt using MiniMax.",
+     "input_schema": {"type": "object", "properties": {"prompt": {"type": "string", "maxLength": 1500}, "aspect_ratio": {"type": "string", "default": "1:1", "enum": ["1:1", "16:9", "4:3", "3:2", "2:3", "3:4", "9:16", "21:9"]}}, "required": ["prompt"]}},
 ]
 
 # ═══════════════════════════════════════════════════════════
@@ -137,7 +175,7 @@ TOOLS = [
 
 TOOL_HANDLERS = {
     "bash": run_bash, "read_file": run_read, "write_file": run_write,
-    "edit_file": run_edit, "glob": run_glob,
+    "edit_file": run_edit, "glob": run_glob, "generate_image": run_generate_image,
 }
 
 
@@ -171,7 +209,7 @@ def agent_loop(messages: list):
 
 
 if __name__ == "__main__":
-    print("s02: Tool Use — 在 s01 基础上加了 4 个工具")
+    print("s02: Tool Use - adds 5 tools on top of s01")
     print("输入问题，回车发送。输入 q 退出。\n")
 
     history = []
